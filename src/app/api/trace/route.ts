@@ -1,0 +1,165 @@
+import { NextResponse } from 'next/server';
+const JSCPP = require('JSCPP');
+
+function formatVariable(val: any): string {
+    if (val === undefined || val === null) {
+        return "undefined";
+    }
+    if (typeof val === 'object') {
+        if (Array.isArray(val)) {
+            return `[${val.join(', ')}]`;
+        }
+        // In JSCPP, complex types might have a primitive representation or just be an object.
+        if (val.target !== undefined && typeof val.target === 'object' && val.target.v) {
+            return formatVariable(val.target.v);
+        }
+        // Attempt to extract values from JSCPP's memory representation if possible
+        if (val.v !== undefined) {
+             return formatVariable(val.v);
+        }
+        try {
+            return JSON.stringify(val);
+        } catch (e) {
+            return "[Object]";
+        }
+    }
+    return String(val);
+}
+
+export async function POST(req: Request) {
+  try {
+    const { code } = await req.json();
+    if (!code) {
+      return NextResponse.json({ error: "Code is required" }, { status: 400 });
+    }
+
+    let output = "";
+    
+    let returnValues: Record<string, string> = {};
+    let mydebugger;
+    try {
+      mydebugger = JSCPP.run(code, "", {
+        debug: true,
+        stdio: { write: (s: string) => output += s }
+      });
+      
+      if (mydebugger.rt && mydebugger.rt.interp) {
+          const originalReturn = mydebugger.rt.interp.visitors.JumpStatement_return;
+          mydebugger.rt.interp.visitors.JumpStatement_return = function*(interp: any, s: any, param: any) {
+              const result = yield* originalReturn.call(this, interp, s, param);
+              if (result && result[0] === "return" && result.length > 1) {
+                  const retValue = result[1];
+                  const scopes = mydebugger.rt.scope;
+                  for (let i = scopes.length - 1; i >= 0; i--) {
+                      const sScope = scopes[i];
+                      if (sScope.$name && sScope.$name.startsWith('function ')) {
+                          if (sScope.__callKey) {
+                              returnValues[sScope.__callKey] = formatVariable(retValue);
+                          }
+                          break;
+                      }
+                  }
+              }
+              return result;
+          }
+      }
+    } catch (e: any) {
+      return NextResponse.json({ error: e.message || "Compilation failed" }, { status: 400 });
+    }
+
+    const traces = [];
+    let done = false;
+    let stepCount = 0;
+    
+    while (!done && stepCount < 20000) { // Safety limit to avoid infinite loops
+      done = mydebugger.next();
+      if (done !== false) break;
+      
+      const node = mydebugger.nextNode();
+      if (!node) continue;
+      
+      const line_num = node.sLine;
+      if (!line_num) continue;
+      
+      let func_name = "global";
+      let vars: Record<string, any> = {};
+      let stack = [];
+      
+      const scopes = mydebugger.rt.scope;
+      if (scopes && scopes.length > 0) {
+        // Collect stack frames (functions)
+        for (let i = 0; i < scopes.length; i++) {
+            const s = scopes[i];
+            if (s.$name && s.$name.startsWith('function ')) {
+                const name = s.$name.replace('function ', '');
+                
+                let frameVars: Record<string, any> = {};
+                let endIdx = scopes.length;
+                for (let j = i + 1; j < scopes.length; j++) {
+                    if (scopes[j].$name && scopes[j].$name.startsWith('function ')) {
+                        endIdx = j;
+                        break;
+                    }
+                }
+                
+                // Collect variables backwards from endIdx - 1 down to i
+                for (let j = endIdx - 1; j >= i; j--) {
+                    const innerS = scopes[j];
+                    if (innerS.variables) {
+                        for (const v in innerS.variables) {
+                            if (!(v in frameVars)) {
+                                frameVars[v] = formatVariable(innerS.variables[v].v);
+                            }
+                        }
+                    }
+                }
+                
+                // Attach a unique call key to the scope to map return values later
+                if (!s.__callKey) {
+                    s.__callKey = `${name}(${Object.values(frameVars).join(",")})`;
+                }
+                
+                stack.push({ functionName: name, variables: frameVars, callKey: s.__callKey });
+            }
+        }
+        
+        if (stack.length > 0) {
+            func_name = stack[stack.length - 1].functionName;
+            vars = stack[stack.length - 1].variables || {};
+        }
+      }
+      
+      // Only push a trace if it's a new line or variables changed significantly?
+      // LLDB records every stopped line. JSCPP might stop on the same line multiple times (for each subexpression).
+      // Let's record every step. The frontend will filter if needed, or we can filter adjacent identical traces.
+      
+      // Filter out identical adjacent traces to reduce payload size
+      const currentTraceStr = JSON.stringify({ func_name, line_num, vars, stackLength: stack.length });
+      if (traces.length > 0) {
+          const prev = traces[traces.length - 1];
+          const prevTraceStr = JSON.stringify({ func_name: prev.functionName, line_num: prev.line, vars: prev.localVariables, stackLength: prev.stack.length });
+          if (currentTraceStr === prevTraceStr) {
+              continue; // Skip identical consecutive traces
+          }
+      }
+
+      traces.push({
+         functionName: func_name,
+         line: line_num,
+         localVariables: vars,
+         stack: stack
+      });
+      
+      stepCount++;
+    }
+    
+    return NextResponse.json({
+      traces: traces,
+      stdout: output,
+      returnValues: returnValues
+    });
+
+  } catch (err: any) {
+    return NextResponse.json({ error: "Server error: " + err.message }, { status: 500 });
+  }
+}
