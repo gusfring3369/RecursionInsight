@@ -16,6 +16,7 @@ interface TreeNode {
   children: TreeNode[];
   isActive: boolean;
   isComplete: boolean;
+  prints?: string;
 }
 
 export function CallTree() {
@@ -55,6 +56,7 @@ export function CallTree() {
           children: [],
           isActive: true,
           isComplete: false,
+          prints: trace.stdout || undefined,
         };
         stack[stack.length - 1].children.push(node);
         stack.push(node);
@@ -64,6 +66,9 @@ export function CallTree() {
         node.isComplete = true;
         // Look up the real return value from the returnValues map
         node.returnValue = returnValues[node.callKey] || undefined;
+        if (trace.stdout) {
+            node.prints = (node.prints || "") + trace.stdout;
+        }
       } else if (trace.type === "step") {
         // Update args if they changed
         if (stack.length > 1) {
@@ -71,6 +76,10 @@ export function CallTree() {
             node.args = Object.entries(trace.localVariables)
             .map(([k, v]) => `${k}=${v}`)
             .join(", ");
+            
+            if (trace.stdout) {
+                node.prints = (node.prints || "") + trace.stdout;
+            }
         }
       }
     }
@@ -113,8 +122,16 @@ export function CallTree() {
         >
           <div className="font-bold text-sm">{node.name}</div>
           <div className="text-xs opacity-80 font-mono mt-1">{node.args}</div>
+          {node.prints && (
+            <div className="mt-2 w-full max-w-[12rem]">
+              <div className="text-[9px] uppercase text-gray-500 tracking-widest font-semibold mb-0.5 text-left">stdout</div>
+              <div className="text-[11px] font-mono px-2 py-1 rounded bg-gray-950 text-gray-300 border border-gray-700/50 whitespace-pre-wrap text-left break-words shadow-inner">
+                {node.prints}
+              </div>
+            </div>
+          )}
           {node.isComplete && node.returnValue && (
-            <div className="text-xs mt-1.5 font-mono font-bold px-2 py-0.5 rounded bg-green-500/10 text-green-400 border border-green-500/20">
+            <div className="text-xs mt-2 font-mono font-bold px-2 py-0.5 rounded bg-green-500/10 text-green-400 border border-green-500/20">
               → {node.returnValue}
             </div>
           )}

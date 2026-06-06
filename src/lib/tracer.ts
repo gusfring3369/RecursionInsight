@@ -8,6 +8,7 @@ export interface TraceData {
   depth: number;
   line: number;
   stack: StackFrame[];
+  stdout?: string;
 }
 
 export interface StackFrame {
@@ -80,7 +81,8 @@ export async function generateTrace(code: string): Promise<TraceResult> {
       localVariables: raw.localVariables || {},
       depth,
       line: raw.line,
-      stack: raw.stack
+      stack: raw.stack,
+      stdout: raw.stdout
     });
     
     lastDepth = depth;

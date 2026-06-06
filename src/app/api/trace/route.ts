@@ -46,13 +46,19 @@ export async function POST(req: Request) {
     }
 
     let output = "";
+    let stepStdout = "";
     
     let returnValues: Record<string, string> = {};
     let mydebugger: any;
     try {
       mydebugger = JSCPP.run(code, "", {
         debug: true,
-        stdio: { write: (s: string) => output += s }
+        stdio: { 
+            write: (s: string) => {
+                output += s;
+                stepStdout += s;
+            }
+        }
       });
       
       if (mydebugger.rt && mydebugger.rt.interp) {
@@ -145,12 +151,12 @@ export async function POST(req: Request) {
       // LLDB records every stopped line. JSCPP might stop on the same line multiple times (for each subexpression).
       // Let's record every step. The frontend will filter if needed, or we can filter adjacent identical traces.
       
-      // Filter out identical adjacent traces to reduce payload size
+      // Filter out identical adjacent traces to reduce payload size (unless there's stdout)
       const currentTraceStr = JSON.stringify({ func_name, line_num, vars, stackLength: stack.length });
-      if (traces.length > 0) {
+      if (traces.length > 0 && !stepStdout) {
           const prev = traces[traces.length - 1];
           const prevTraceStr = JSON.stringify({ func_name: prev.functionName, line_num: prev.line, vars: prev.localVariables, stackLength: prev.stack.length });
-          if (currentTraceStr === prevTraceStr) {
+          if (currentTraceStr === prevTraceStr && !prev.stdout) {
               continue; // Skip identical consecutive traces
           }
       }
@@ -159,9 +165,11 @@ export async function POST(req: Request) {
          functionName: func_name,
          line: line_num,
          localVariables: vars,
-         stack: stack
+         stack: stack,
+         stdout: stepStdout
       });
       
+      stepStdout = "";
       stepCount++;
     }
     
