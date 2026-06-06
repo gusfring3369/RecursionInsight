@@ -179,21 +179,55 @@ export function CallTree() {
           centerOnInit={true}
           wheel={{ step: 0.1 }}
         >
-          <TransformComponent wrapperStyle={{ width: "100%", height: "100%" }}>
-            <div className="p-16 min-w-full min-h-full flex justify-center items-start">
-              {traces.length === 0 ? (
-                <div className="h-full flex items-center justify-center text-gray-600 font-medium">
-                  Run code to generate trace
+          {({ zoomIn, zoomOut, resetTransform }) => (
+            <>
+              <div className="absolute bottom-6 right-6 z-50 flex flex-col gap-2 bg-gray-900/80 p-2 rounded-lg border border-gray-700 backdrop-blur-md shadow-xl">
+                <button 
+                  onClick={() => zoomIn(0.2)} 
+                  className="p-2 text-gray-400 hover:text-white hover:bg-gray-800 rounded transition-colors"
+                  title="Zoom In"
+                >
+                  <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0zM10 7v3m0 0v3m0-3h3m-3 0H7" />
+                  </svg>
+                </button>
+                <button 
+                  onClick={() => zoomOut(0.2)} 
+                  className="p-2 text-gray-400 hover:text-white hover:bg-gray-800 rounded transition-colors"
+                  title="Zoom Out"
+                >
+                  <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0zM13 10H7" />
+                  </svg>
+                </button>
+                <div className="w-full h-px bg-gray-700 my-1"></div>
+                <button 
+                  onClick={() => resetTransform()} 
+                  className="p-2 text-gray-400 hover:text-white hover:bg-gray-800 rounded transition-colors"
+                  title="Reset View"
+                >
+                  <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 8V4m0 0h4M4 4l5 5m11-1V4m0 0h-4m4 0l-5 5M4 16v4m0 0h4m-4 0l5-5m11 5l-5-5m5 5v-4m0 4h-4" />
+                  </svg>
+                </button>
+              </div>
+              <TransformComponent wrapperStyle={{ width: "100%", height: "100%" }}>
+                <div className="p-16 min-w-full min-h-full flex justify-center items-start">
+                  {traces.length === 0 ? (
+                    <div className="h-full flex items-center justify-center text-gray-600 font-medium">
+                      Run code to generate trace
+                    </div>
+                  ) : tree && tree.children.length > 0 ? (
+                    renderNode(tree, true)
+                  ) : (
+                    <div className="h-full flex items-center justify-center text-gray-600 font-medium">
+                      No recursive calls yet
+                    </div>
+                  )}
                 </div>
-              ) : tree && tree.children.length > 0 ? (
-                renderNode(tree, true)
-              ) : (
-                <div className="h-full flex items-center justify-center text-gray-600 font-medium">
-                  No recursive calls yet
-                </div>
-              )}
-            </div>
-          </TransformComponent>
+              </TransformComponent>
+            </>
+          )}
         </TransformWrapper>
         
         {/* Aesthetic background glow */}
