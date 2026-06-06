@@ -36,7 +36,7 @@ export async function POST(req: Request) {
     let output = "";
     
     let returnValues: Record<string, string> = {};
-    let mydebugger;
+    let mydebugger: any;
     try {
       mydebugger = JSCPP.run(code, "", {
         debug: true,
