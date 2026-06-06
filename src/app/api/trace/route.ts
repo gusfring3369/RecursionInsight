@@ -9,8 +9,20 @@ function formatVariable(val: any): string {
         if (Array.isArray(val)) {
             return `[${val.join(', ')}]`;
         }
+        // Handle C-style string arrays (char*)
+        if (val.target !== undefined && Array.isArray(val.target)) {
+            if (val.target.length > 0 && val.target[0] && val.target[0].t && val.target[0].t.name === 'char') {
+                let str = "";
+                for (let i = 0; i < val.target.length; i++) {
+                    if (val.target[i].v === 0) break;
+                    str += String.fromCharCode(val.target[i].v);
+                }
+                return `"${str}"`;
+            }
+        }
+        
         // In JSCPP, complex types might have a primitive representation or just be an object.
-        if (val.target !== undefined && typeof val.target === 'object' && val.target.v) {
+        if (val.target !== undefined && typeof val.target === 'object' && val.target.v !== undefined) {
             return formatVariable(val.target.v);
         }
         // Attempt to extract values from JSCPP's memory representation if possible
