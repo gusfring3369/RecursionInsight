@@ -14,5 +14,7 @@ body {
   color: var(--foreground);
   background: var(--background);
   font-family: Arial, Helvetica, sans-serif;
-  overflow: hidden; /* App is full screen */
+  /* The app fills the viewport (h-dvh on <main>), but the page itself may
+     scroll on very short viewports (min-height on <main>) instead of
+     clipping panels. */
 }
