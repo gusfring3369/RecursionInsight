@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useTraceStore } from "@/store/useTraceStore";
 import { useShallow } from "zustand/react/shallow";
 import { motion } from "framer-motion";
@@ -164,6 +165,7 @@ export function CallTree() {
   const hasSteps = useTraceStore((s) => s.steps.length > 0);
   const transformRef = useRef<ReactZoomPanPinchRef | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
 
   // Tidy-tree layout, computed ONCE per run from the immutable full tree.
   const layout: Layout | null = useMemo(() => {
@@ -234,9 +236,13 @@ export function CallTree() {
     };
   }, [tree]);
 
-  // Auto-fit/center the tree whenever a new run produces a new layout.
-  useEffect(() => {
-    if (!layout || !transformRef.current || !containerRef.current) return;
+  // Fit/center the tree inside the current container viewport.
+  const fitToView = useCallback(() => {
+    if (!transformRef.current || !containerRef.current) return;
+    if (!layout) {
+      transformRef.current.resetTransform();
+      return;
+    }
     const cw = containerRef.current.clientWidth;
     const ch = containerRef.current.clientHeight;
     if (cw === 0 || ch === 0) return;
@@ -246,8 +252,35 @@ export function CallTree() {
     transformRef.current.setTransform(x, y, scale, 250);
   }, [layout]);
 
-  return (
-    <div className="h-full w-full flex flex-col bg-gray-950 overflow-hidden relative min-h-0">
+  // Auto-fit/center the tree whenever a new run produces a new layout.
+  useEffect(() => {
+    fitToView();
+  }, [fitToView]);
+
+  // Re-fit after entering/exiting fullscreen (container size changes), and
+  // let Escape exit fullscreen.
+  useEffect(() => {
+    // Wait a frame so the container has its new size before measuring.
+    const raf = requestAnimationFrame(() => fitToView());
+    if (!isFullscreen) return () => cancelAnimationFrame(raf);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setIsFullscreen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [isFullscreen, fitToView]);
+
+  const panel = (
+    <div
+      className={
+        isFullscreen
+          ? "fixed inset-0 z-50 flex flex-col bg-gray-950 overflow-hidden"
+          : "h-full w-full flex flex-col bg-gray-950 overflow-hidden relative min-h-0"
+      }
+    >
       <div className="flex items-center px-4 py-2 bg-gray-900/80 border-b border-gray-800 text-sm text-gray-300 font-medium z-10">
         <svg className="w-4 h-4 mr-2 text-purple-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
           <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 16V4m0 0L3 8m4-4l4 4m6 0v12m0 0l4-4m-4 4l-4-4" />
@@ -293,26 +326,34 @@ export function CallTree() {
                 </button>
                 <div className="w-full h-px bg-gray-700 my-1"></div>
                 <button
-                  onClick={() => {
-                    // Reset = re-fit the tree to the viewport.
-                    if (layout && transformRef.current && containerRef.current) {
-                      const cw = containerRef.current.clientWidth;
-                      const ch = containerRef.current.clientHeight;
-                      const scale = Math.min(1, cw / layout.width, ch / layout.height);
-                      const x = (cw - layout.width * scale) / 2;
-                      const y = Math.max((ch - layout.height * scale) / 2, 8);
-                      transformRef.current.setTransform(x, y, scale, 250);
-                    } else {
-                      transformRef.current?.resetTransform();
-                    }
-                  }}
+                  onClick={fitToView}
                   className="p-2 text-gray-400 hover:text-white hover:bg-gray-800 rounded transition-colors"
                   title="Fit Tree to View"
                   aria-label="Fit tree to view"
                 >
+                  {/* Viewfinder-corners icon: "fit to frame". */}
                   <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 8V4m0 0h4M4 4l5 5m11-1V4m0 0h-4m4 0l-5 5M4 16v4m0 0h4m-4 0l5-5m11 5l-5-5m5 5v-4m0 4h-4" />
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 9V5a1 1 0 011-1h4M15 4h4a1 1 0 011 1v4M20 15v4a1 1 0 01-1 1h-4M9 20H5a1 1 0 01-1-1v-4" />
+                    <rect x="9.25" y="9.25" width="5.5" height="5.5" rx="1" strokeWidth={2} />
                   </svg>
+                </button>
+                <button
+                  onClick={() => setIsFullscreen((f) => !f)}
+                  className="p-2 text-gray-400 hover:text-white hover:bg-gray-800 rounded transition-colors"
+                  title={isFullscreen ? "Exit Fullscreen (Esc)" : "Enter Fullscreen"}
+                  aria-label={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"}
+                >
+                  {isFullscreen ? (
+                    // Arrows pointing inward: exit fullscreen.
+                    <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 9L4 4m5 5V5m0 4H5m10 0l5-5m-5 5V5m0 4h4M9 15l-5 5m5-5v4m0-4H5m10 0l5 5m-5-5v4m0-4h4" />
+                    </svg>
+                  ) : (
+                    // Arrows pointing outward: enter fullscreen.
+                    <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 8V4m0 0h4M4 4l5 5m11-1V4m0 0h-4m4 0l-5 5M4 16v4m0 0h4m-4 0l5-5m11 5l-5-5m5 5v-4m0 4h-4" />
+                    </svg>
+                  )}
                 </button>
               </div>
               <TransformComponent wrapperStyle={{ width: "100%", height: "100%" }}>
@@ -345,4 +386,12 @@ export function CallTree() {
       </div>
     </div>
   );
+
+  // Portal the fullscreen panel to <body> so ancestor stacking contexts /
+  // overflow clipping (panel wrappers use overflow-hidden + z-index) cannot
+  // clip it or paint siblings above it.
+  if (isFullscreen && typeof document !== "undefined") {
+    return createPortal(panel, document.body);
+  }
+  return panel;
 }
