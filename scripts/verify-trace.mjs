@@ -32,7 +32,7 @@ function assert(cond, msg) {
 }
 
 function boolEq(actual, expected) {
-  // JSCPP may format C++ bools as 0/1 or false/true.
+  // gdb formats C++ bools as true/false; tolerate 0/1 too.
   const truthy = ["1", "true"];
   const falsy = ["0", "false"];
   return (expected ? truthy : falsy).includes(String(actual));
@@ -296,12 +296,178 @@ int main() {
 }
 
 // ---------------------------------------------------------------------------
+// 6. N-Queens (classes + vector<string> + vector<vector<string>> + methods):
+//    real-C++ features JSCPP could never run. 4x4 board has exactly 2
+//    solutions; solve() is void (return event without a value).
+// ---------------------------------------------------------------------------
+async function verifyNQueens() {
+  console.log("\n=== N-Queens 4x4 (class, STL, void returns) ===");
+  const { tree, data } = await buildFor(`#include <iostream>
+#include <vector>
+#include <string>
+using namespace std;
+
+// Classic N-Queens solver using backtracking.
+class NQueensSolver {
+public:
+    NQueensSolver(int n) : size(n) {}
+
+    // Returns true when it is safe to place a queen at (row, col).
+    bool isSafe(vector<string>& board, int row, int col) {
+        for (int i = 0; i < row; i++)
+            if (board[i][col] == 'Q') return false;
+        for (int i = row - 1, j = col - 1; i >= 0 && j >= 0; i--, j--)
+            if (board[i][j] == 'Q') return false;
+        for (int i = row - 1, j = col + 1; i >= 0 && j < size; i--, j++)
+            if (board[i][j] == 'Q') return false;
+        return true;
+    }
+
+    // Recursively try to place queens row by row (backtracking).
+    void solve(vector<string>& board, int row) {
+        if (row == size) {
+            solutions.push_back(board);
+            return;
+        }
+        for (int col = 0; col < size; col++) {
+            if (isSafe(board, row, col)) {
+                board[row][col] = 'Q';
+                solve(board, row + 1);
+                board[row][col] = '.';  // backtrack
+            }
+        }
+    }
+
+    vector<vector<string>> solveNQueens() {
+        vector<string> board(size, string(size, '.'));
+        solve(board, 0);
+        return solutions;
+    }
+
+private:
+    int size;
+    vector<vector<string>> solutions;
+};
+
+int main() {
+    NQueensSolver solver(4);
+    vector<vector<string>> solutions = solver.solveNQueens();
+    cout << "Found " << solutions.size() << " solutions for a 4x4 board." << endl;
+    for (vector<string>& solution : solutions) {
+        for (string& rowStr : solution) {
+            cout << rowStr << endl;
+        }
+        cout << endl;
+    }
+    return 0;
+}`);
+
+  assert(
+    data.stdout.includes("Found 2 solutions for a 4x4 board."),
+    "stdout announces 2 solutions"
+  );
+  assert(
+    data.stdout.includes(".Q..\n...Q\nQ...\n..Q.") && data.stdout.includes("..Q.\nQ...\n...Q\n.Q.."),
+    "stdout contains both solution boards"
+  );
+
+  const solves = nodesNamed(tree, "solve");
+  const isSafes = nodesNamed(tree, "isSafe");
+  // 4x4 N-Queens backtracking: exactly 17 solve() and 60 isSafe() invocations.
+  assert(solves.length === 17, `17 solve() invocations, got ${solves.length}`);
+  assert(isSafes.length === 60, `60 isSafe() invocations, got ${isSafes.length}`);
+
+  // Structure: main -> solveNQueens -> solve(row=0); solve children include
+  // both isSafe and deeper solve calls.
+  const root = tree.roots[0];
+  assert(root.name === "main", "root is main");
+  const sq = nodesNamed(tree, "solveNQueens")[0];
+  assert(sq && tree.nodeByUid.get(sq.parentUid)?.name === "main", "solveNQueens's parent is main");
+  const solve0 = solves.find((s) => s.argsAtCall.row === "0");
+  assert(solve0 && tree.nodeByUid.get(solve0.parentUid)?.name === "solveNQueens", "solve(row=0) hangs off solveNQueens");
+
+  // Every solve's parent is solve or solveNQueens; every isSafe's parent is solve.
+  assert(
+    solves.every((s) => ["solve", "solveNQueens"].includes(tree.nodeByUid.get(s.parentUid)?.name)),
+    "every solve() parent is solve/solveNQueens"
+  );
+  assert(
+    isSafes.every((s) => tree.nodeByUid.get(s.parentUid)?.name === "solve"),
+    "every isSafe() parent is solve"
+  );
+
+  // row covers 0..4 (row=4 hits the base case that records a solution).
+  const rows = new Set(solves.map((s) => s.argsAtCall.row));
+  for (const r of ["0", "1", "2", "3", "4"]) {
+    assert(rows.has(r), `some solve() was called with row=${r}`);
+  }
+
+  // void solve(): return event exists (node completes) but has NO value chip.
+  assert(
+    solves.every((s) => s.returnStepIndex !== null && s.returnValue === undefined),
+    "void solve() nodes complete without a return value"
+  );
+  // bool isSafe(): every return value is exactly true/false.
+  assert(
+    isSafes.every((s) => s.returnValue === "true" || s.returnValue === "false"),
+    "every isSafe() returns true/false"
+  );
+  assert(isSafes.some((s) => s.returnValue === "false"), "some isSafe() returned false (conflicts found)");
+}
+
+// ---------------------------------------------------------------------------
+// 7. Compile errors: real g++ diagnostics (file:line:col: error: ...).
+// ---------------------------------------------------------------------------
+async function verifyCompileError() {
+  console.log("\n=== compile error diagnostics ===");
+  // Missing semicolon: g++ reports it at the NEXT token's location (line 4),
+  // exactly like it would in VSCode's terminal.
+  const res = await fetch(`${BASE_URL}/api/trace`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      code: `#include <iostream>
+int main() {
+    int x = 5
+    std::cout << x;
+    return 0;
+}`,
+    }),
+  });
+  const data = await res.json();
+  assert(res.status === 400, `compile error returns HTTP 400, got ${res.status}`);
+  assert(/main\.cpp:4:\d+: error:/.test(data.error), "diagnostic cites main.cpp:4 with column, gcc-style");
+  assert(/expected ‘,’ or ‘;’|expected ',' or ';'/.test(data.error), "diagnostic text is gcc's expected-';' message");
+  assert(/\^~*/.test(data.error), "diagnostic includes gcc's caret column marker");
+
+  // Undeclared identifier: the other classic.
+  const res2 = await fetch(`${BASE_URL}/api/trace`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      code: `#include <iostream>
+int main() {
+    std::cout << y;
+    return 0;
+}`,
+    }),
+  });
+  const data2 = await res2.json();
+  assert(res2.status === 400, `undeclared-var error returns HTTP 400, got ${res2.status}`);
+  assert(/main\.cpp:3:\d+: error:/.test(data2.error), "diagnostic cites main.cpp:3 with column");
+  assert(/‘y’ was not declared in this scope|'y' was not declared in this scope/.test(data2.error),
+    "diagnostic is gcc's 'was not declared in this scope'");
+}
+
+// ---------------------------------------------------------------------------
 try {
   await verifyFactorial();
   await verifyFib();
   await verifyMutual();
   await verifyThreeWay();
   await verifySumArray();
+  await verifyNQueens();
+  await verifyCompileError();
 } catch (e) {
   failures++;
   console.error(`\nUNEXPECTED ERROR: ${e.message}`);

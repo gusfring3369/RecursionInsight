@@ -13,6 +13,8 @@ interface TraceStore {
   isPlaying: boolean;
   speedMs: number;
   error: string | null;
+  /** Non-fatal server notice (e.g. trace truncation). */
+  notice: string | null;
 
   setCode: (code: string) => void;
   runCode: () => void;
@@ -48,13 +50,14 @@ export const useTraceStore = create<TraceStore>((set, get) => ({
   isPlaying: false,
   speedMs: 500,
   error: null,
+  notice: null,
 
   setCode: (code) => set({ code }),
 
   runCode: async () => {
     const { code } = get();
     try {
-      set({ error: null, output: "", isPlaying: false });
+      set({ error: null, notice: null, output: "", isPlaying: false });
       const result = await generateTrace(code);
       // Build the full tree a single time. Playback (currentStepIndex
       // changes) never touches it again.
@@ -66,10 +69,11 @@ export const useTraceStore = create<TraceStore>((set, get) => ({
         currentStepIndex: 0,
         isPlaying: false,
         error: null,
+        notice: result.notice,
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      set({ error: message, output: "", steps: [], tree: null, isPlaying: false });
+      set({ error: message, notice: null, output: "", steps: [], tree: null, isPlaying: false });
     }
   },
 

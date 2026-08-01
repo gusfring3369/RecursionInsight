@@ -6,6 +6,7 @@ import { useTraceStore } from "@/store/useTraceStore";
 export function OutputConsole() {
   const output = useTraceStore((state) => state.output);
   const error = useTraceStore((state) => state.error);
+  const notice = useTraceStore((state) => state.notice);
   const [collapsed, setCollapsed] = useState(false);
 
   return (
@@ -30,6 +31,11 @@ export function OutputConsole() {
       </button>
       {!collapsed && (
         <div className="flex-1 min-h-0 overflow-auto p-4 font-mono text-sm">
+          {notice && !error && (
+            <div className="mb-2 px-3 py-1.5 rounded border border-yellow-600/40 bg-yellow-500/10 text-yellow-300 text-xs">
+              {notice}
+            </div>
+          )}
           {error ? (
             <div className="text-red-400 whitespace-pre-wrap">{error}</div>
           ) : output ? (

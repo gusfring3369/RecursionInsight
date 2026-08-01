@@ -6,6 +6,8 @@ export interface TraceResult {
   steps: RawTraceStep[];
   output: string;
   returnValues: Record<number, string>;
+  /** Non-fatal server notice (e.g. "trace truncated at N steps"). */
+  notice: string | null;
 }
 
 /**
@@ -34,6 +36,7 @@ export async function generateTrace(code: string): Promise<TraceResult> {
   return {
     steps: data.traces as RawTraceStep[],
     output: data.stdout || "",
-    returnValues: data.returnValues || {}
+    returnValues: data.returnValues || {},
+    notice: data.notice || null
   };
 }

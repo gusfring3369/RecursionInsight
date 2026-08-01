@@ -1,198 +1,188 @@
-/* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-require-imports --
- * JSCPP is an untyped CommonJS library; its runtime objects (scopes, memory
- * cells, interpreter visitors) have no type declarations, so interop here is
- * necessarily `any`-based. */
-import { NextResponse } from 'next/server';
-const JSCPP = require('JSCPP');
+/**
+ * /api/trace -- real-toolchain C++ trace endpoint.
+ *
+ * Pipeline: g++ (-g -O0 -std=c++17) compile in a per-request temp dir, then a
+ * GDB Python tracer (scripts/gdb-tracer.py) steps line-by-line through the
+ * user's source only and emits uid-tagged stack snapshots plus exact return
+ * values (FinishBreakpoints). Compile errors are returned verbatim -- the
+ * same file:line:col diagnostics gcc prints in any editor/terminal.
+ *
+ * The response shape is the exact protocol src/lib/treeBuilder.ts consumes:
+ *   traces:       [{ functionName, line, localVariables, stack, stdout }]
+ *   stdout:       full program output
+ *   returnValues: { uid: value }      (absent for void/unavailable returns)
+ *   notice:       string | null      (non-fatal, e.g. truncation -- UI banner)
+ *   truncated:    boolean
+ */
+import { NextResponse } from "next/server";
+import { execFile } from "node:child_process";
+import { mkdtemp, writeFile, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
-function formatVariable(val: any): string {
-    if (val === undefined || val === null) {
-        return "undefined";
-    }
-    if (typeof val === 'object') {
-        if (Array.isArray(val)) {
-            return `[${val.join(', ')}]`;
-        }
-        // Handle C-style string arrays (char*)
-        if (val.target !== undefined && Array.isArray(val.target)) {
-            if (val.target.length > 0 && val.target[0] && val.target[0].t && val.target[0].t.name === 'char') {
-                let str = "";
-                for (let i = 0; i < val.target.length; i++) {
-                    if (val.target[i].v === 0) break;
-                    str += String.fromCharCode(val.target[i].v);
-                }
-                return `"${str}"`;
-            }
-        }
+const COMPILE_TIMEOUT_MS = 15_000;
+const TRACE_WALL_SECS = 12; // tracer's internal soft budget
+const GDB_TIMEOUT_MS = 20_000; // hard kill (SIGKILL) above the soft budget
+const MAX_STEPS = 3_000;
+const MAX_STDOUT_BYTES = 64 * 1024;
+const MAX_CODE_BYTES = 128 * 1024;
 
-        // In JSCPP, complex types might have a primitive representation or just be an object.
-        if (val.target !== undefined && typeof val.target === 'object' && val.target.v !== undefined) {
-            return formatVariable(val.target.v);
-        }
-        // Attempt to extract values from JSCPP's memory representation if possible
-        if (val.v !== undefined) {
-             return formatVariable(val.v);
-        }
-        try {
-            return JSON.stringify(val);
-        } catch {
-            return "[Object]";
-        }
-    }
-    return String(val);
+const TRACER_SCRIPT = path.join(process.cwd(), "scripts", "gdb-tracer.py");
+
+interface TracerStep {
+  line: number;
+  stack: { uid: number; functionName: string; variables: Record<string, string> }[];
+  stdout: string;
+}
+
+interface TracerResult {
+  steps: TracerStep[];
+  returnValues: Record<string, string>;
+  truncated: boolean;
+  notice: string | null;
+}
+
+function run(
+  cmd: string,
+  args: string[],
+  opts: { cwd: string; timeoutMs: number; env?: NodeJS.ProcessEnv }
+): Promise<{ code: number; stdout: string; stderr: string; killed: boolean }> {
+  return new Promise((resolve) => {
+    const child = execFile(
+      cmd,
+      args,
+      {
+        cwd: opts.cwd,
+        timeout: opts.timeoutMs,
+        killSignal: "SIGKILL",
+        maxBuffer: 16 * 1024 * 1024,
+        env: opts.env ?? process.env,
+      },
+      (err, stdout, stderr) => {
+        const errCode = err ? (err as unknown as { code?: unknown }).code : 0;
+        resolve({
+          code: typeof errCode === "number" ? errCode : err ? 1 : 0,
+          stdout: String(stdout),
+          stderr: String(stderr),
+          killed: Boolean(err && (err as { killed?: boolean }).killed),
+        });
+      }
+    );
+    void child;
+  });
 }
 
 export async function POST(req: Request) {
+  let workDir: string | null = null;
   try {
     const { code } = await req.json();
-    if (!code) {
+    if (!code || typeof code !== "string") {
       return NextResponse.json({ error: "Code is required" }, { status: 400 });
     }
+    if (Buffer.byteLength(code, "utf8") > MAX_CODE_BYTES) {
+      return NextResponse.json({ error: "Source file too large" }, { status: 400 });
+    }
 
-    let output = "";
-    let stepStdout = "";
+    workDir = await mkdtemp(path.join(tmpdir(), "rtrace-"));
+    const srcPath = path.join(workDir, "main.cpp");
+    const binPath = path.join(workDir, "prog");
+    await writeFile(srcPath, code, "utf8");
 
-    // Return values keyed by the invocation's globally-unique id (uid).
-    // Two invocations with identical arguments (e.g. fib(2) called twice
-    // inside fib(5)) are distinct uids, so they can never collide.
-    const returnValues: Record<number, string> = {};
-    let uidCounter = 0;
+    // --- Compile with the real toolchain; forward real diagnostics. -------
+    const compile = await run(
+      "g++",
+      ["-g", "-O0", "-std=c++17", "-fno-omit-frame-pointer", "-o", binPath, srcPath],
+      { cwd: workDir, timeoutMs: COMPILE_TIMEOUT_MS }
+    );
+    if (compile.code !== 0) {
+      // Show diagnostics exactly as gcc emits them, with the temp-dir prefix
+      // stripped so locations read `main.cpp:12:5: error: ...`.
+      const diagnostics =
+        (compile.stderr || compile.stdout || "Compilation failed")
+          .split(workDir + path.sep)
+          .join("")
+          .trim() || "Compilation failed";
+      return NextResponse.json({ error: diagnostics }, { status: 400 });
+    }
 
-    // Assign a monotonically-increasing unique invocation id to a function
-    // scope the first time it is seen (either in a step snapshot or in the
-    // return-statement hook). The scope object lives for the duration of the
-    // invocation, so tagging it gives exact invocation identity.
-    const getUid = (scope: any): number => {
-        if (scope.__uid === undefined) {
-            scope.__uid = uidCounter++;
-        }
-        return scope.__uid;
-    };
+    // --- Trace under GDB. -------------------------------------------------
+    const tracePath = path.join(workDir, "trace.json");
+    const stdoutPath = path.join(workDir, "stdout.txt");
+    const gdb = await run(
+      "gdb",
+      ["--batch", "-nx", "-x", TRACER_SCRIPT, binPath],
+      {
+        cwd: workDir,
+        timeoutMs: GDB_TIMEOUT_MS,
+        env: {
+          ...process.env,
+          TRACE_SRC: srcPath,
+          TRACE_OUT: tracePath,
+          TRACE_STDOUT: stdoutPath,
+          TRACE_MAX_STEPS: String(MAX_STEPS),
+          TRACE_WALL_SECS: String(TRACE_WALL_SECS),
+        },
+      }
+    );
 
-    let mydebugger: any;
+    let result: TracerResult;
     try {
-      mydebugger = JSCPP.run(code, "", {
-        debug: true,
-        stdio: {
-            write: (s: string) => {
-                output += s;
-                stepStdout += s;
-            }
-        }
-      });
-
-      if (mydebugger.rt && mydebugger.rt.interp) {
-          const originalReturn = mydebugger.rt.interp.visitors.JumpStatement_return;
-          mydebugger.rt.interp.visitors.JumpStatement_return = function*(interp: any, s: any, param: any) {
-              const result = yield* originalReturn.call(this, interp, s, param);
-              if (result && result[0] === "return" && result.length > 1) {
-                  const retValue = result[1];
-                  const scopes = mydebugger.rt.scope;
-                  for (let i = scopes.length - 1; i >= 0; i--) {
-                      const sScope = scopes[i];
-                      if (sScope.$name && sScope.$name.startsWith('function ')) {
-                          returnValues[getUid(sScope)] = formatVariable(retValue);
-                          break;
-                      }
-                  }
-              }
-              return result;
-          }
+      result = JSON.parse(await readFile(tracePath, "utf8")) as TracerResult;
+    } catch {
+      if (gdb.killed) {
+        return NextResponse.json(
+          { error: `Execution timed out after ${GDB_TIMEOUT_MS / 1000}s (infinite loop?)` },
+          { status: 400 }
+        );
       }
-    } catch (e: any) {
-      return NextResponse.json({ error: e.message || "Compilation failed" }, { status: 400 });
+      return NextResponse.json(
+        { error: "Tracing failed: " + (gdb.stderr || gdb.stdout || "no trace produced").slice(0, 2000) },
+        { status: 500 }
+      );
     }
 
-    const traces = [];
-    let done = false;
-    let stepCount = 0;
-
-    while (!done && stepCount < 20000) { // Safety limit to avoid infinite loops
-      done = mydebugger.next();
-      if (done !== false) break;
-
-      const node = mydebugger.nextNode();
-      if (!node) continue;
-
-      const line_num = node.sLine;
-      if (!line_num) continue;
-
-      let func_name = "global";
-      let vars: Record<string, any> = {};
-      const stack = [];
-
-      const scopes = mydebugger.rt.scope;
-      if (scopes && scopes.length > 0) {
-        // Collect stack frames (functions)
-        for (let i = 0; i < scopes.length; i++) {
-            const s = scopes[i];
-            if (s.$name && s.$name.startsWith('function ')) {
-                const name = s.$name.replace('function ', '');
-
-                const frameVars: Record<string, any> = {};
-                let endIdx = scopes.length;
-                for (let j = i + 1; j < scopes.length; j++) {
-                    if (scopes[j].$name && scopes[j].$name.startsWith('function ')) {
-                        endIdx = j;
-                        break;
-                    }
-                }
-
-                // Collect variables backwards from endIdx - 1 down to i
-                for (let j = endIdx - 1; j >= i; j--) {
-                    const innerS = scopes[j];
-                    if (innerS.variables) {
-                        for (const v in innerS.variables) {
-                            if (!(v in frameVars)) {
-                                frameVars[v] = formatVariable(innerS.variables[v].v);
-                            }
-                        }
-                    }
-                }
-
-                stack.push({ uid: getUid(s), functionName: name, variables: frameVars });
-            }
-        }
-
-        if (stack.length > 0) {
-            func_name = stack[stack.length - 1].functionName;
-            vars = stack[stack.length - 1].variables || {};
-        }
+    // Full program stdout (the tracer streams per-step chunks from this file).
+    let fullStdout = "";
+    try {
+      const buf = await readFile(stdoutPath);
+      fullStdout = buf.subarray(0, MAX_STDOUT_BYTES).toString("utf8");
+      if (buf.length > MAX_STDOUT_BYTES) {
+        fullStdout += `\n... [output truncated at ${MAX_STDOUT_BYTES / 1024} KiB]`;
       }
-
-      // Filter out identical adjacent traces to reduce payload size.
-      // CRITICAL: the comparison includes the FULL stack (every frame's uid
-      // and variables), so a stack-composition change (a call or a return,
-      // even one that keeps the same depth/function name) can NEVER be
-      // swallowed by the dedup.
-      const currentTraceStr = JSON.stringify({ line: line_num, stack });
-      if (traces.length > 0 && !stepStdout) {
-          const prev = traces[traces.length - 1];
-          const prevTraceStr = JSON.stringify({ line: prev.line, stack: prev.stack });
-          if (currentTraceStr === prevTraceStr && !prev.stdout) {
-              continue; // Skip identical consecutive traces
-          }
-      }
-
-      traces.push({
-         functionName: func_name,
-         line: line_num,
-         localVariables: vars,
-         stack: stack,
-         stdout: stepStdout
-      });
-
-      stepStdout = "";
-      stepCount++;
+    } catch {
+      /* program produced no output */
     }
 
-    return NextResponse.json({
-      traces: traces,
-      stdout: output,
-      returnValues: returnValues
+    // uid keys arrive as strings from JSON; the client indexes Record<number, string>.
+    const returnValues: Record<number, string> = {};
+    for (const [k, v] of Object.entries(result.returnValues)) {
+      returnValues[Number(k)] = v;
+    }
+
+    const traces = result.steps.map((s) => {
+      const top = s.stack.length > 0 ? s.stack[s.stack.length - 1] : null;
+      return {
+        functionName: top ? top.functionName : "global",
+        line: s.line,
+        localVariables: top ? top.variables : {},
+        stack: s.stack,
+        stdout: s.stdout,
+      };
     });
 
-  } catch (err: any) {
-    return NextResponse.json({ error: "Server error: " + err.message }, { status: 500 });
+    return NextResponse.json({
+      traces,
+      stdout: fullStdout,
+      returnValues,
+      truncated: result.truncated,
+      notice: result.notice,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return NextResponse.json({ error: "Server error: " + message }, { status: 500 });
+  } finally {
+    if (workDir) {
+      rm(workDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 }
