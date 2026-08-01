@@ -5,22 +5,22 @@ import { useTraceStore } from "@/store/useTraceStore";
 import { motion, AnimatePresence } from "framer-motion";
 
 export function CallStack() {
-  const traces = useTraceStore((state) => state.traces);
+  const steps = useTraceStore((state) => state.steps);
   const currentStepIndex = useTraceStore((state) => state.currentStepIndex);
 
-  const currentTrace = traces[currentStepIndex];
-  const stack = currentTrace?.stack || [];
+  const currentStep = steps[currentStepIndex];
+  const stack = currentStep?.stack || [];
 
   return (
-    <div className="h-full w-full flex flex-col bg-gray-900/50 backdrop-blur border-l border-gray-800 rounded-tr-xl overflow-hidden">
+    <div className="h-full w-full flex flex-col bg-gray-900/50 backdrop-blur border-l border-gray-800 rounded-tr-xl overflow-hidden min-h-0">
       <div className="flex items-center px-4 py-2 bg-gray-800/80 border-b border-gray-700 text-sm text-gray-300 font-medium z-10">
-        <svg className="w-4 h-4 mr-2 text-orange-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+        <svg className="w-4 h-4 mr-2 text-orange-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
           <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 6h16M4 10h16M4 14h16M4 18h16" />
         </svg>
         Call Stack
       </div>
 
-      <div className="flex-1 overflow-auto p-4 flex flex-col-reverse gap-2">
+      <div className="flex-1 min-h-0 overflow-auto p-4 flex flex-col-reverse gap-2">
         <AnimatePresence>
           {stack.length === 0 ? (
             <div className="h-full flex items-center justify-center text-gray-600 font-medium">
@@ -31,7 +31,9 @@ export function CallStack() {
               const isTop = index === stack.length - 1;
               return (
                 <motion.div
-                  key={`${index}-${frame.functionName}`}
+                  // uid is globally unique per invocation, so animations track
+                  // the actual frame identity (not its position).
+                  key={frame.uid}
                   initial={{ opacity: 0, x: 20 }}
                   animate={{ opacity: 1, x: 0 }}
                   exit={{ opacity: 0, scale: 0.95 }}
@@ -58,7 +60,7 @@ export function CallStack() {
                       <div key={key} className="flex items-center text-xs font-mono">
                         <span className="text-purple-400 w-16 truncate">{key}</span>
                         <span className="text-gray-500 mx-1">=</span>
-                        <span className="text-green-400 font-medium">{String(val)}</span>
+                        <span className="text-green-400 font-medium break-all">{String(val)}</span>
                       </div>
                     ))}
                     {Object.keys(frame.variables).length === 0 && (
