@@ -1,11 +1,14 @@
 import { create } from "zustand";
-import { TraceData, generateTrace } from "@/lib/tracer";
+import { generateTrace, TraceStep } from "@/lib/tracer";
+import { buildTree, CallNode, TraceTree } from "@/lib/treeBuilder";
 
 interface TraceStore {
   code: string;
-  traces: TraceData[];
+  /** Raw uid-tagged steps from the server. Immutable after a run. */
+  steps: TraceStep[];
+  /** Full call tree, built exactly ONCE per run. Immutable after a run. */
+  tree: TraceTree | null;
   output: string;
-  returnValues: Record<string, string>;
   currentStepIndex: number;
   isPlaying: boolean;
   speedMs: number;
@@ -15,6 +18,8 @@ interface TraceStore {
   runCode: () => void;
   setStep: (index: number) => void;
   nextStep: () => void;
+  /** Advance up to n steps in a single state update (used by Max speed). */
+  advanceSteps: (n: number) => void;
   prevStep: () => void;
   togglePlay: () => void;
   setSpeed: (ms: number) => void;
@@ -36,36 +41,62 @@ int main() {
 
 export const useTraceStore = create<TraceStore>((set, get) => ({
   code: DEFAULT_CODE,
-  traces: [],
+  steps: [],
+  tree: null,
   output: "",
-  returnValues: {},
   currentStepIndex: 0,
   isPlaying: false,
   speedMs: 500,
   error: null,
 
   setCode: (code) => set({ code }),
-  
+
   runCode: async () => {
     const { code } = get();
     try {
       set({ error: null, output: "", isPlaying: false });
       const result = await generateTrace(code);
-      set({ traces: result.traces, output: result.output, returnValues: result.returnValues, currentStepIndex: 0, isPlaying: false, error: null });
-    } catch (err: any) {
-      set({ error: err.message, output: "", returnValues: {}, isPlaying: false });
+      // Build the full tree a single time. Playback (currentStepIndex
+      // changes) never touches it again.
+      const tree = buildTree(result.steps, result.returnValues);
+      set({
+        steps: result.steps,
+        tree,
+        output: result.output,
+        currentStepIndex: 0,
+        isPlaying: false,
+        error: null,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      set({ error: message, output: "", steps: [], tree: null, isPlaying: false });
     }
   },
 
-  setStep: (index) => set({ currentStepIndex: index }),
+  setStep: (index) => {
+    const { steps } = get();
+    const clamped = Math.max(0, Math.min(index, Math.max(steps.length - 1, 0)));
+    set({ currentStepIndex: clamped });
+  },
 
   nextStep: () => {
-    const { currentStepIndex, traces } = get();
-    if (currentStepIndex < traces.length - 1) {
+    const { currentStepIndex, steps } = get();
+    if (currentStepIndex < steps.length - 1) {
       set({ currentStepIndex: currentStepIndex + 1 });
     } else {
       set({ isPlaying: false });
     }
+  },
+
+  advanceSteps: (n) => {
+    const { currentStepIndex, steps } = get();
+    const last = steps.length - 1;
+    if (currentStepIndex >= last) {
+      set({ isPlaying: false });
+      return;
+    }
+    const next = Math.min(currentStepIndex + n, last);
+    set({ currentStepIndex: next, ...(next >= last ? { isPlaying: false } : {}) });
   },
 
   prevStep: () => {
@@ -79,3 +110,5 @@ export const useTraceStore = create<TraceStore>((set, get) => ({
 
   setSpeed: (speedMs) => set({ speedMs }),
 }));
+
+export type { CallNode, TraceTree };

@@ -1,3 +1,7 @@
+/* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-require-imports --
+ * JSCPP is an untyped CommonJS library; its runtime objects (scopes, memory
+ * cells, interpreter visitors) have no type declarations, so interop here is
+ * necessarily `any`-based. */
 import { NextResponse } from 'next/server';
 const JSCPP = require('JSCPP');
 
@@ -20,7 +24,7 @@ function formatVariable(val: any): string {
                 return `"${str}"`;
             }
         }
-        
+
         // In JSCPP, complex types might have a primitive representation or just be an object.
         if (val.target !== undefined && typeof val.target === 'object' && val.target.v !== undefined) {
             return formatVariable(val.target.v);
@@ -31,7 +35,7 @@ function formatVariable(val: any): string {
         }
         try {
             return JSON.stringify(val);
-        } catch (e) {
+        } catch {
             return "[Object]";
         }
     }
@@ -47,20 +51,36 @@ export async function POST(req: Request) {
 
     let output = "";
     let stepStdout = "";
-    
-    let returnValues: Record<string, string> = {};
+
+    // Return values keyed by the invocation's globally-unique id (uid).
+    // Two invocations with identical arguments (e.g. fib(2) called twice
+    // inside fib(5)) are distinct uids, so they can never collide.
+    const returnValues: Record<number, string> = {};
+    let uidCounter = 0;
+
+    // Assign a monotonically-increasing unique invocation id to a function
+    // scope the first time it is seen (either in a step snapshot or in the
+    // return-statement hook). The scope object lives for the duration of the
+    // invocation, so tagging it gives exact invocation identity.
+    const getUid = (scope: any): number => {
+        if (scope.__uid === undefined) {
+            scope.__uid = uidCounter++;
+        }
+        return scope.__uid;
+    };
+
     let mydebugger: any;
     try {
       mydebugger = JSCPP.run(code, "", {
         debug: true,
-        stdio: { 
+        stdio: {
             write: (s: string) => {
                 output += s;
                 stepStdout += s;
             }
         }
       });
-      
+
       if (mydebugger.rt && mydebugger.rt.interp) {
           const originalReturn = mydebugger.rt.interp.visitors.JumpStatement_return;
           mydebugger.rt.interp.visitors.JumpStatement_return = function*(interp: any, s: any, param: any) {
@@ -71,9 +91,7 @@ export async function POST(req: Request) {
                   for (let i = scopes.length - 1; i >= 0; i--) {
                       const sScope = scopes[i];
                       if (sScope.$name && sScope.$name.startsWith('function ')) {
-                          if (sScope.__callKey) {
-                              returnValues[sScope.__callKey] = formatVariable(retValue);
-                          }
+                          returnValues[getUid(sScope)] = formatVariable(retValue);
                           break;
                       }
                   }
@@ -88,21 +106,21 @@ export async function POST(req: Request) {
     const traces = [];
     let done = false;
     let stepCount = 0;
-    
+
     while (!done && stepCount < 20000) { // Safety limit to avoid infinite loops
       done = mydebugger.next();
       if (done !== false) break;
-      
+
       const node = mydebugger.nextNode();
       if (!node) continue;
-      
+
       const line_num = node.sLine;
       if (!line_num) continue;
-      
+
       let func_name = "global";
       let vars: Record<string, any> = {};
-      let stack = [];
-      
+      const stack = [];
+
       const scopes = mydebugger.rt.scope;
       if (scopes && scopes.length > 0) {
         // Collect stack frames (functions)
@@ -110,8 +128,8 @@ export async function POST(req: Request) {
             const s = scopes[i];
             if (s.$name && s.$name.startsWith('function ')) {
                 const name = s.$name.replace('function ', '');
-                
-                let frameVars: Record<string, any> = {};
+
+                const frameVars: Record<string, any> = {};
                 let endIdx = scopes.length;
                 for (let j = i + 1; j < scopes.length; j++) {
                     if (scopes[j].$name && scopes[j].$name.startsWith('function ')) {
@@ -119,7 +137,7 @@ export async function POST(req: Request) {
                         break;
                     }
                 }
-                
+
                 // Collect variables backwards from endIdx - 1 down to i
                 for (let j = endIdx - 1; j >= i; j--) {
                     const innerS = scopes[j];
@@ -131,31 +149,26 @@ export async function POST(req: Request) {
                         }
                     }
                 }
-                
-                // Attach a unique call key to the scope to map return values later
-                if (!s.__callKey) {
-                    s.__callKey = `${name}(${Object.values(frameVars).join(",")})`;
-                }
-                
-                stack.push({ functionName: name, variables: frameVars, callKey: s.__callKey });
+
+                stack.push({ uid: getUid(s), functionName: name, variables: frameVars });
             }
         }
-        
+
         if (stack.length > 0) {
             func_name = stack[stack.length - 1].functionName;
             vars = stack[stack.length - 1].variables || {};
         }
       }
-      
-      // Only push a trace if it's a new line or variables changed significantly?
-      // LLDB records every stopped line. JSCPP might stop on the same line multiple times (for each subexpression).
-      // Let's record every step. The frontend will filter if needed, or we can filter adjacent identical traces.
-      
-      // Filter out identical adjacent traces to reduce payload size (unless there's stdout)
-      const currentTraceStr = JSON.stringify({ func_name, line_num, vars, stackLength: stack.length });
+
+      // Filter out identical adjacent traces to reduce payload size.
+      // CRITICAL: the comparison includes the FULL stack (every frame's uid
+      // and variables), so a stack-composition change (a call or a return,
+      // even one that keeps the same depth/function name) can NEVER be
+      // swallowed by the dedup.
+      const currentTraceStr = JSON.stringify({ line: line_num, stack });
       if (traces.length > 0 && !stepStdout) {
           const prev = traces[traces.length - 1];
-          const prevTraceStr = JSON.stringify({ func_name: prev.functionName, line_num: prev.line, vars: prev.localVariables, stackLength: prev.stack.length });
+          const prevTraceStr = JSON.stringify({ line: prev.line, stack: prev.stack });
           if (currentTraceStr === prevTraceStr && !prev.stdout) {
               continue; // Skip identical consecutive traces
           }
@@ -168,11 +181,11 @@ export async function POST(req: Request) {
          stack: stack,
          stdout: stepStdout
       });
-      
+
       stepStdout = "";
       stepCount++;
     }
-    
+
     return NextResponse.json({
       traces: traces,
       stdout: output,
